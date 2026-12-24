@@ -92,7 +92,9 @@ def _angle_deg(a: LandmarkLike, b: LandmarkLike, c: LandmarkLike) -> float:
 
 
 def _palm_size(landmarks: Sequence[LandmarkLike]) -> float:
-    return _dist_2d(landmarks[WRIST], landmarks[MIDDLE_MCP])
+    wrist_to_middle = _dist_2d(landmarks[WRIST], landmarks[MIDDLE_MCP])
+    palm_width = _dist_2d(landmarks[INDEX_MCP], landmarks[PINKY_MCP])
+    return max(wrist_to_middle, palm_width)
 
 
 def _is_finger_extended(
@@ -559,3 +561,129 @@ class FingerTapTracker:
         stale = [hand_id for hand_id in self._hands if hand_id not in active]
         for hand_id in stale:
             del self._hands[hand_id]
+
+
+@dataclass
+class _SmoothPoint:
+    x: float
+    y: float
+    z: float = 0.0
+
+
+class _OneEuroScalar:
+    """One-Euro adaptive low-pass filter: smooth when still, responsive when fast."""
+
+    def __init__(self, min_cutoff: float = 1.2, beta: float = 0.04, d_cutoff: float = 1.0) -> None:
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self._x_prev: float | None = None
+        self._dx_prev: float = 0.0
+        self._t_prev: float | None = None
+
+    @staticmethod
+    def _alpha(cutoff: float, dt: float) -> float:
+        tau = 1.0 / (2.0 * math.pi * max(cutoff, 1e-6))
+        return 1.0 / (1.0 + tau / max(dt, 1e-6))
+
+    def filter(self, x: float, t: float) -> float:
+        if self._x_prev is None or self._t_prev is None:
+            self._x_prev = x
+            self._t_prev = t
+            self._dx_prev = 0.0
+            return x
+        dt = max(1e-3, t - self._t_prev)
+        dx = (x - self._x_prev) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
+        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
+        a = self._alpha(cutoff, dt)
+        x_hat = a * x + (1.0 - a) * self._x_prev
+        self._x_prev = x_hat
+        self._dx_prev = dx_hat
+        self._t_prev = t
+        return x_hat
+
+
+class HandLandmarkSmoother:
+    """Per-hand One-Euro Filter for all 21 (x, y, z) landmarks."""
+
+    def __init__(self, min_cutoff: float = 1.2, beta: float = 0.04) -> None:
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self._filters: Dict[int, list[tuple[_OneEuroScalar, _OneEuroScalar, _OneEuroScalar]]] = {}
+
+    def smooth(
+        self, hand_id: int, landmarks: Sequence[LandmarkLike], timestamp_s: float
+    ) -> list[_SmoothPoint]:
+        if len(landmarks) != 21:
+            raise ValueError(f"Expected 21 hand landmarks, got {len(landmarks)}")
+        per_hand = self._filters.get(hand_id)
+        if per_hand is None:
+            per_hand = [
+                (
+                    _OneEuroScalar(self.min_cutoff, self.beta),
+                    _OneEuroScalar(self.min_cutoff, self.beta),
+                    _OneEuroScalar(self.min_cutoff, self.beta),
+                )
+                for _ in range(21)
+            ]
+            self._filters[hand_id] = per_hand
+
+        out: list[_SmoothPoint] = []
+        for lm, (fx, fy, fz) in zip(landmarks, per_hand):
+            z = float(getattr(lm, "z", 0.0))
+            out.append(
+                _SmoothPoint(
+                    x=fx.filter(float(lm.x), timestamp_s),
+                    y=fy.filter(float(lm.y), timestamp_s),
+                    z=fz.filter(z, timestamp_s),
+                )
+            )
+        return out
+
+    def prune(self, active_hand_ids: Sequence[int]) -> None:
+        active = set(active_hand_ids)
+        stale = [hid for hid in self._filters if hid not in active]
+        for hid in stale:
+            del self._filters[hid]
+
+
+class HandIDTracker:
+    """Assign stable integer IDs to detected hands using handedness and wrist proximity."""
+
+    def __init__(self, max_match_dist: float = 0.25) -> None:
+        self.max_match_dist = max_match_dist
+        self._next_id = 0
+        self._active: Dict[int, Tuple[str, float, float]] = {}
+
+    def match(
+        self, detections: Sequence[Tuple[Sequence[LandmarkLike], str]]
+    ) -> list[int]:
+        assigned: list[int] = []
+        used_ids: set[int] = set()
+        new_active: Dict[int, Tuple[str, float, float]] = {}
+
+        for landmarks, handedness in detections:
+            wx, wy = float(landmarks[WRIST].x), float(landmarks[WRIST].y)
+            best_id: int | None = None
+            best_score = float("inf")
+            for hid, (prev_hand, px, py) in self._active.items():
+                if hid in used_ids:
+                    continue
+                dist = math.hypot(wx - px, wy - py)
+                penalty = 0.0 if prev_hand == handedness else 0.12
+                score = dist + penalty
+                if dist <= self.max_match_dist and score < best_score:
+                    best_score = score
+                    best_id = hid
+
+            if best_id is None:
+                best_id = self._next_id
+                self._next_id += 1
+            used_ids.add(best_id)
+            new_active[best_id] = (handedness, wx, wy)
+            assigned.append(best_id)
+
+        self._active = new_active
+        return assigned

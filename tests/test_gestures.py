@@ -9,7 +9,15 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gestures import FingerTapTracker, GestureSmoother, INDEX_TIP, THUMB_TIP, classify_gesture
+from gestures import (
+    FingerTapTracker,
+    GestureSmoother,
+    HandIDTracker,
+    HandLandmarkSmoother,
+    INDEX_TIP,
+    THUMB_TIP,
+    classify_gesture,
+)
 
 
 @dataclass
@@ -289,6 +297,27 @@ class TestFingerTapTracker(unittest.TestCase):
         for name, metrics in res.fingers.items():
             self.assertEqual(len(metrics.joints), 4, msg=f"{name} should have 4 joints")
             self.assertEqual(metrics.tip_pos, metrics.joints[-1])
+
+
+class TestDetectionStabilizers(unittest.TestCase):
+    def test_landmark_smoother_dampens_jitter(self):
+        smoother = HandLandmarkSmoother(min_cutoff=1.0, beta=0.01)
+        h0 = _open_palm()
+        h1 = _open_palm()
+        h1[INDEX_TIP] = Point(h1[INDEX_TIP].x + 0.02, h1[INDEX_TIP].y)
+        smoother.smooth(0, h0, 0.0)
+        out = smoother.smooth(0, h1, 0.033)
+        self.assertGreater(out[INDEX_TIP].x, h0[INDEX_TIP].x)
+        self.assertLess(out[INDEX_TIP].x, h1[INDEX_TIP].x)
+
+    def test_hand_id_tracker_preserves_identity_on_reorder(self):
+        tracker = HandIDTracker()
+        left = _open_palm()
+        right = _transform(_open_palm(), dx=0.35)
+        id_l, id_r = tracker.match([(left, "Left"), (right, "Right")])
+        # Swap list order next frame: IDs must stay attached to their hands.
+        id_r2, id_l2 = tracker.match([(right, "Right"), (left, "Left")])
+        self.assertEqual((id_l2, id_r2), (id_l, id_r))
 
 
 if __name__ == "__main__":
