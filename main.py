@@ -21,8 +21,22 @@ from detector import (
     draw_motion_overlay,
     render_dashboard,
 )
-from gestures import FingerTapTracker, GestureSmoother, classify_gesture
+from face_detector import (
+    DEFAULT_FACE_MODEL_PATH,
+    FaceDetector,
+    FaceMetricsTracker,
+    draw_face_overlay,
+)
+from gestures import (
+    FingerTapTracker,
+    GestureResult,
+    GestureSmoother,
+    HandIDTracker,
+    HandLandmarkSmoother,
+    classify_gesture,
+)
 from gpio_io import DEFAULT_GPIO_PINS, FingerGPIOController, GPIO_MODES
+from web_stream import MJPEGStreamServer
 
 
 class RpiCamCapture:
@@ -252,6 +266,46 @@ def parse_args() -> argparse.Namespace:
         default=1.5,
         help="Seconds with no hand before turning all GPIO pins OFF (0 disables, default: 1.5)",
     )
+    parser.add_argument(
+        "--no-face",
+        action="store_true",
+        help="Disable face detection and facial-part identification",
+    )
+    parser.add_argument(
+        "--max-faces",
+        type=int,
+        default=1,
+        help="Max faces to detect (default: 1)",
+    )
+    parser.add_argument(
+        "--face-model",
+        type=Path,
+        default=DEFAULT_FACE_MODEL_PATH,
+        help=f"Path to face_landmarker.task model (default: {DEFAULT_FACE_MODEL_PATH})",
+    )
+    parser.add_argument(
+        "--face-stride",
+        type=int,
+        default=2,
+        help="Run face inference every N frames to boost FPS (default: 2)",
+    )
+    parser.add_argument(
+        "--drowsy-seconds",
+        type=float,
+        default=1.5,
+        help="Seconds eyes must stay closed to raise DROWSY alert (default: 1.5)",
+    )
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="Serve the live dashboard over HTTP as an MJPEG stream",
+    )
+    parser.add_argument(
+        "--web-port",
+        type=int,
+        default=8080,
+        help="Port for the --web MJPEG dashboard server (default: 8080)",
+    )
     return parser.parse_args()
 
 
@@ -297,8 +351,25 @@ def main() -> int:
         print(f"Error initializing hand detector: {exc}", file=sys.stderr)
         return 1
 
+    face_detector = None
+    if not args.no_face:
+        try:
+            face_detector = FaceDetector(
+                model_path=args.face_model,
+                num_faces=args.max_faces,
+                auto_download=not args.no_download,
+                infer_width=args.infer_width,
+                enhance_contrast=args.enhance_contrast,
+            )
+        except Exception as exc:
+            detector.close()
+            print(f"Error initializing face detector: {exc}", file=sys.stderr)
+            return 1
+
     cap = open_camera(args)
     if cap is None:
+        if face_detector is not None:
+            face_detector.close()
         detector.close()
         print(
             f"Error: Could not open webcam index {args.camera}. "
@@ -308,7 +379,19 @@ def main() -> int:
         return 1
 
     smoother = GestureSmoother(window_size=args.smooth_window)
+    count_smoother = GestureSmoother(window_size=max(3, args.smooth_window))
+    landmark_smoother = HandLandmarkSmoother()
+    hand_id_tracker = HandIDTracker()
     tap_tracker = FingerTapTracker()
+    face_metrics_tracker = FaceMetricsTracker(drowsy_seconds=args.drowsy_seconds)
+    face_stride = max(1, args.face_stride)
+    frame_index = 0
+    last_face_results = []
+    web_server = None
+    if args.web:
+        web_server = MJPEGStreamServer(port=args.web_port)
+        web_server.start()
+        print(f"Live web dashboard streaming at http://0.0.0.0:{args.web_port}/")
     gpio_timeout = None if args.gpio_timeout <= 0 else args.gpio_timeout
     try:
         gpio_ctrl = FingerGPIOController(
@@ -325,7 +408,8 @@ def main() -> int:
         print(f"Error initializing GPIO controller: {exc}", file=sys.stderr)
         return 1
     show_debug = False
-    window_name = "Hand Gesture Detector"
+    show_face_labels = True
+    window_name = "AI Hand & Face Tracker"
     start_time = time.monotonic()
     prev_frame_time = start_time
     fps = 0.0
@@ -353,11 +437,21 @@ def main() -> int:
             "last_tap_amp",
             "last_iti_ms",
             "just_tapped",
+            "face_detected",
+            "left_eye_ratio",
+            "right_eye_ratio",
+            "mouth_open_ratio",
+            "blink_count",
+            "drowsy",
+            "yawning",
+            "head_pose",
+            "emotion",
+            "emotion_conf",
         ])
 
     print(
-        "Running webcam gesture detector. "
-        "Press 'q' or Esc to quit, 'f' to toggle debug overlay, 'r' to reset taps."
+        "Running AI hand & face tracker. "
+        "Press 'q'/Esc to quit, 'f' joints, 'v' face labels, 'r' reset taps."
     )
     try:
         while True:
@@ -378,22 +472,38 @@ def main() -> int:
 
             elapsed_s = now - start_time
             timestamp_ms = int(elapsed_s * 1000)
+            frame_index += 1
             detections = detector.detect(frame, timestamp_ms)
 
-            active_ids = []
+            face_results = []
+            if face_detector is not None:
+                if frame_index == 1 or (frame_index - 1) % face_stride == 0:
+                    last_face_results = face_detector.detect(frame, timestamp_ms)
+                face_results = last_face_results
+            primary_face = face_results[0] if face_results else None
+            face_metrics = face_metrics_tracker.update(primary_face, elapsed_s)
+
+            active_ids = hand_id_tracker.match(detections)
             hand_entries = []
-            for hand_idx, (landmarks, handedness) in enumerate(detections):
-                active_ids.append(hand_idx)
-                gesture = classify_gesture(landmarks)
-                smoothed_label = smoother.update(hand_idx, gesture.name)
-                motion = tap_tracker.update(hand_idx, landmarks, elapsed_s)
+            for hand_id, (raw_landmarks, handedness) in zip(active_ids, detections):
+                landmarks = landmark_smoother.smooth(hand_id, raw_landmarks, elapsed_s)
+                raw_gesture = classify_gesture(landmarks)
+                smoothed_label = smoother.update(hand_id, raw_gesture.name)
+                smoothed_count = count_smoother.update(hand_id, str(raw_gesture.finger_count))
+                gesture = GestureResult(
+                    name=raw_gesture.name,
+                    fingers=raw_gesture.fingers,
+                    palm_size=raw_gesture.palm_size,
+                    finger_count=int(smoothed_count),
+                )
+                motion = tap_tracker.update(hand_id, landmarks, elapsed_s)
                 hand_entries.append((handedness, gesture, smoothed_label, motion))
                 if csv_writer is not None:
                     idx_m = motion.fingers["index"]
                     any_just_tapped = any(m.just_tapped for m in motion.fingers.values())
                     csv_writer.writerow([
                         f"{elapsed_s:.4f}",
-                        hand_idx,
+                        hand_id,
                         handedness,
                         smoothed_label,
                         motion.movement_level,
@@ -408,6 +518,16 @@ def main() -> int:
                         f"{motion.last_tap_amp:.4f}",
                         f"{motion.last_iti_ms:.1f}",
                         int(any_just_tapped),
+                        int(primary_face is not None),
+                        f"{primary_face.left_eye_ratio:.4f}" if primary_face else "",
+                        f"{primary_face.right_eye_ratio:.4f}" if primary_face else "",
+                        f"{primary_face.mouth_open_ratio:.4f}" if primary_face else "",
+                        face_metrics.blink_count,
+                        int(face_metrics.drowsy),
+                        int(face_metrics.yawning),
+                        face_metrics.head_pose,
+                        face_metrics.emotion,
+                        f"{face_metrics.emotion_confidence:.3f}",
                     ])
                 draw_hand_overlay(
                     frame_bgr=frame,
@@ -420,6 +540,8 @@ def main() -> int:
                 draw_motion_overlay(frame_bgr=frame, motion=motion)
 
             smoother.prune(active_ids)
+            count_smoother.prune(active_ids)
+            landmark_smoother.prune(active_ids)
             tap_tracker.prune(active_ids)
             if hand_entries:
                 _, primary_gesture, _, _ = hand_entries[0]
@@ -431,13 +553,30 @@ def main() -> int:
             else:
                 gpio_ctrl.update(None, None, elapsed_s)
 
+            if face_detector is not None:
+                for face_idx, face in enumerate(face_results):
+                    draw_face_overlay(
+                        frame_bgr=frame,
+                        face=face,
+                        part_connections=face_detector.part_connections,
+                        face_index=face_idx,
+                        show_labels=show_face_labels,
+                        emotion=face_metrics.emotion if face_idx == 0 else None,
+                    )
+
             dashboard = render_dashboard(
                 frame_bgr=frame,
                 fps=fps,
                 hand_entries=hand_entries,
                 show_debug=show_debug,
                 gpio_states=gpio_ctrl.status_pairs(),
+                face_results=face_results,
+                face_enabled=face_detector is not None,
+                face_metrics=face_metrics,
             )
+
+            if web_server is not None:
+                web_server.publish(dashboard)
 
             cv2.imshow(window_name, dashboard)
             key = cv2.waitKey(1) & 0xFF
@@ -445,13 +584,20 @@ def main() -> int:
                 break
             if key == ord("f"):
                 show_debug = not show_debug
+            if key == ord("v"):
+                show_face_labels = not show_face_labels
             if key == ord("r"):
                 tap_tracker.reset()
+                face_metrics_tracker.reset()
     finally:
+        if web_server is not None:
+            web_server.close()
         gpio_ctrl.close()
         if log_file is not None:
             log_file.flush()
             log_file.close()
+        if face_detector is not None:
+            face_detector.close()
         detector.close()
         cap.release()
         cv2.destroyAllWindows()

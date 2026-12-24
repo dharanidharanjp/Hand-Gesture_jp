@@ -39,8 +39,25 @@ On the first run, `main.py` automatically downloads Google's `hand_landmarker.ta
 ### Controls
 
 - `q` or `Esc`: Quit
-- `f`: Toggle per-finger extension debug overlay (`T/I/M/R/P: 1/0`)
+- `f`: Toggle per-finger joint labels (`W`, `T1–T4`, `I1–I4`, `M1–M4`, `R1–R4`, `P1–P4`)
+- `v`: Toggle facial-part labels on the live video feed
 - `r`: Reset finger-tapping counters and timing metrics
+
+### Face Detection & Facial-Part Identification
+
+Enabled by default alongside hand tracking using MediaPipe Tasks `FaceLandmarker` (auto-downloads `models/face_landmarker.task`):
+
+- Identifies and color-codes **Face Oval**, **Left/Right Eyebrow**, **Left/Right Eye**, **Left/Right Iris**, **Nose**, and **Mouth**.
+- Displays live **normalized part centers**, **left/right eye & mouth ratios**, **blink count**, **head pose** (`Left`/`Right`/`Up`/`Down`/`Center`), and **DROWSY / YAWN** alerts in the dashboard.
+- Pass `--no-face` to disable face detection, `--max-faces 2` to track multiple faces, `--face-stride 2` to trade face update rate for higher FPS, or `--drowsy-seconds 1.5` to tune drowsiness timing.
+
+### Live Web Dashboard (Optional)
+
+Stream the combined AI Hand & Face Dashboard to any browser on your local network using Python's built-in HTTP server (no extra packages needed):
+
+```bash
+DISPLAY=:0 .venv/bin/python main.py --web --web-port 8080
+```
 
 ### Finger-Tapping & Live Position Telemetry
 
@@ -75,9 +92,14 @@ DISPLAY=:0 .venv/bin/python main.py --gpio --gpio-mode onehot --active-low --gpi
 ## Project Structure
 
 - `main.py` — Live webcam capture loop, FPS HUD, and keyboard controls
-- `detector.py` — MediaPipe Tasks `HandLandmarker` wrapper, model downloader, and OpenCV drawing helpers
+- `detector.py` — MediaPipe Tasks `HandLandmarker` wrapper, model downloader, and dashboard renderer
+- `face_detector.py` — MediaPipe Tasks `FaceLandmarker` wrapper, facial-part identification, and blink/drowsy/yawn/head-pose tracking
+- `web_stream.py` — Built-in HTTP MJPEG server for viewing the live dashboard in a browser
 - `gestures.py` — Scale-invariant 21-landmark gesture classifier and majority-vote temporal smoother
-- `tests/test_gestures.py` — Unit tests for all preset gestures and smoothing
+- `gpio_io.py` — Raspberry Pi 5 GPIO controller (`gpiozero` / `lgpio`)
+- `tests/test_gestures.py` — Unit tests for preset gestures, smoothing, and finger-tap tracking
+- `tests/test_face.py` — Unit tests for facial-part summarization and eye/mouth ratios
+- `tests/test_gpio.py` — Unit tests for Raspberry Pi 5 GPIO mapping and debouncing
 
 ## Run Tests
 
